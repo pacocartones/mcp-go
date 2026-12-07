@@ -19,6 +19,10 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+// errSSEStreamEnded reports a request that cannot be answered because the
+// server ended the SSE stream that carries the responses.
+var errSSEStreamEnded = errors.New("SSE stream ended")
+
 // SSE implements the transport layer of the MCP protocol using Server-Sent Events (SSE).
 // It maintains a persistent HTTP connection to receive server-pushed events
 // while sending requests over regular HTTP POST calls. The client handles
@@ -35,6 +39,11 @@ type SSE struct {
 	headerFunc     HTTPHeaderFunc
 	host           string
 	logger         *slog.Logger
+
+	// streamDone is closed when the reader of the started stream exits.
+	// Responses arrive only on that stream, so a request cannot be answered
+	// after it closes. It is guarded by mu.
+	streamDone chan struct{}
 
 	// startMu protects startDone. Concurrent Start calls share one active
 	// handshake and may cancel independently; Start and Close must not
@@ -337,7 +346,11 @@ func (c *SSE) start(ctx context.Context) error {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
-	go c.readSSE(resp.Body, endpointChan, endpointOnce)
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		c.readSSE(resp.Body, endpointChan, endpointOnce)
+	}()
 
 	// Wait for the endpoint to be received
 	endpointTimeout := c.endpointTimeout
@@ -373,6 +386,9 @@ func (c *SSE) start(ctx context.Context) error {
 		c.lifecycleMu.Unlock()
 		return ErrTransportClosed
 	}
+	c.mu.Lock()
+	c.streamDone = streamDone
+	c.mu.Unlock()
 	c.started.Store(true)
 	startSucceeded = true
 	c.lifecycleMu.Unlock()
@@ -583,6 +599,7 @@ func (c *SSE) SendRequest(
 
 	c.mu.RLock()
 	endpoint := c.endpoint
+	streamDone := c.streamDone
 	c.mu.RUnlock()
 
 	if endpoint == nil {
@@ -744,6 +761,22 @@ func (c *SSE) SendRequest(
 			return response, nil
 		}
 		return nil, fmt.Errorf("connection has been closed")
+	case <-streamDone:
+		// The reader delivers what it read before it exits, so a response
+		// that arrived just before the end is already in the channel.
+		select {
+		case response, ok := <-responseChan:
+			if ok {
+				return response, nil
+			}
+			return nil, fmt.Errorf("connection has been closed")
+		default:
+		}
+		deleteResponseChan()
+		if c.closed.Load() {
+			return nil, fmt.Errorf("connection has been closed")
+		}
+		return nil, errSSEStreamEnded
 	}
 }
 
