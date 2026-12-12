@@ -1646,7 +1646,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 		}()
 		// No fixed deadline, as on stdio: an elicitation waits on a person and a
 		// sampling request on a model, and either can take longer than any limit.
-		requestCtx, cancel := context.WithCancel(ctx)
+		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 		defer cancel()
 
 		response, err := handler(requestCtx, request)
